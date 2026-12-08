@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live camera</title>
+<style>
+:root{--bg:#f3f5f8;--card:#fff;--ink:#14213d;--mut:#6b7686;--line:#e3e8ef;--acc:#1f6feb;--ok:#1a9d5a;--bad:#d64545}
+@media (prefers-color-scheme:dark){:root{--bg:#0e131b;--card:#171e29;--ink:#e8edf5;--mut:#93a0b4;--line:#263041;--acc:#5b9bff;--ok:#4cc38a;--bad:#ff7b7b}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:900px;margin:0 auto;padding:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
+canvas{width:100%;height:auto;border-radius:12px;background:#000;display:block;image-rendering:auto}
+button,input{font:inherit;padding:9px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+button{background:var(--acc);color:#fff;border:0;font-weight:600;cursor:pointer}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}.grow{flex:1}.mut{color:var(--mut);font-size:13px}
+.chip{font-size:12px;padding:3px 9px;border-radius:99px;background:var(--line);color:var(--mut)}.ok{color:var(--ok)}.bad{color:var(--bad)}
+.hide{display:none}
+</style></head><body><main>
+<div id="login" class="card hide"><h2 style="margin-top:0">Live camera</h2>
+ <div class="row"><input id="tok" type="password" class="grow" placeholder="Viewer password"><button id="go">Watch</button></div>
+ <div id="loginMsg" class="mut"></div></div>
+<div id="view" class="card hide">
+ <div class="row"><b class="grow">Live camera</b><span id="chip" class="chip">Starting</span><button id="stop">Pause</button></div>
+ <canvas id="cv" width="640" height="480"></canvas>
+ <div class="row mut" style="margin:8px 0 0"><span id="fps">&mdash;</span><span id="info"></span></div>
+ <p class="mut" style="margin-bottom:0" id="hint"></p>
+</div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), sleep=ms=>new Promise(r=>setTimeout(r,ms)), dec=new TextDecoder();
+let token=localStorage.getItem("view_token")||"", running=false, userPaused=false, ctl=null, mode="stream";
+const cv=$("cv"), g=cv.getContext("2d"); g.imageSmoothingQuality="high";
+function chip(t,c){const e=$("chip");e.textContent=t;e.className="chip "+(c||"");}
+function badToken(){running=false;localStorage.removeItem("view_token");$("view").classList.add("hide");$("login").classList.remove("hide");$("loginMsg").textContent="Wrong password";}
+
+// ---- drawing + even-paced playback ------------------------------------------------------------------------------
+let shown=0, fpsT=performance.now(), lastShown=0, lastMeta={};
+function draw(bmp,m){
+  if(cv.width!==bmp.width||cv.height!==bmp.height){cv.width=bmp.width;cv.height=bmp.height;}
+  g.drawImage(bmp,0,0);
+  if(m.boxes&&m.fw){g.lineWidth=2;g.strokeStyle="#4cc38a";const sx=bmp.width/m.fw,sy=bmp.height/m.fh;for(const b of m.boxes)g.strokeRect(b.x1*sx,b.y1*sy,(b.x2-b.x1)*sx,(b.y2-b.y1)*sy);}
+  lastShown=performance.now(); lastMeta=m; shown++;
+  const dt=(lastShown-fpsT)/1000; if(dt>=2){$("fps").textContent=(shown/dt).toFixed(1)+" pictures/s";shown=0;fpsT=lastShown;}
+  $("info").textContent=(m.faces!=null?" · faces: "+m.faces:"")+(m.last?" · last marked: "+m.last:"")+(mode==="stream"?" · buffer "+Math.round(D)+" ms":"");
+  chip("Live","ok"); $("hint").textContent="";
+}
+// Pictures carry their capture time "t". They are shown at  base + t + D  so uneven network delivery is smoothed out;
+// D grows by itself when pictures arrive late and shrinks slowly when the link is steady.
+const q=[]; let base=null, D=250, lastT=0;
+function enqueue(bmp,m){
+  const now=performance.now();
+  if(m.t==null){draw(bmp,m);bmp.close();return;}
+  if(base===null||m.t<lastT-1000){while(q.length)q.pop().bmp.close();base=now-m.t;}
+  lastT=m.t;
+  let target=base+m.t+D;
+  if(now>target){D=Math.min(1500,D+(now-target));target=base+m.t+D;}
+  q.push({bmp,m,target});
+  while(q.length>12)q.shift().bmp.close();
+}
+function tick(){
+  const now=performance.now(); let pick=-1;
+  for(let i=0;i<q.length;i++)if(q[i].target<=now)pick=i;
+  if(pick>=0){for(let i=0;i<pick;i++)q[i].bmp.close(); const f=q[pick]; q.splice(0,pick+1); draw(f.bmp,f.m); f.bmp.close();}
+  if(D>150)D-=0.3;
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+function onHeartbeat(m){
+  if(performance.now()-lastShown<6000)return;
+  const off=m.dev<0||m.dev>20000;
+  chip(off?"Device offline":"Waiting for picture",off?"bad":"");
+  $("hint").textContent=off?"The device has not contacted the server recently. Check its power and Wi-Fi.":"The device starts sending within a few seconds.";
+}
+
+// ---- push stream (preferred) --------------------------------------------------------------------------------------
+async function streamLoop(){
+  let fails=0;
+  while(running){
+    ctl=new AbortController(); let got=0; const started=performance.now();
+    try{
+      const r=await fetch("/api/stream",{headers:{"X-Token":token},cache:"no-store",signal:ctl.signal});
+      if(r.status===401){badToken();return;}
+      if(!r.ok||!r.body)throw new Error("status "+r.status);
+      chip("Connected","warn");
+      const rd=r.body.getReader(); let buf=new Uint8Array(0);
+      for(;;){
+        const {value,done}=await rd.read(); if(done)break;
+        const nb=new Uint8Array(buf.length+value.length); nb.set(buf); nb.set(value,buf.length); buf=nb;
+        while(buf.length>=8){
+          const dv=new DataView(buf.buffer,buf.byteOffset,8), ml=dv.getUint32(0), jl=dv.getUint32(4);
+          if(buf.length<8+ml+jl)break;
+          let m={}; try{m=JSON.parse(dec.decode(buf.subarray(8,8+ml)));}catch(e){}
+          const jpg=buf.slice(8+ml,8+ml+jl); buf=buf.subarray(8+ml+jl); got++;
+          if(m.hb){onHeartbeat(m);continue;}
+          if(jl>0){const bmp=await createImageBitmap(new Blob([jpg],{type:"image/jpeg"})); enqueue(bmp,m);}
+        }
+      }
+      throw new Error("stream ended");
+    }catch(e){
+      if(!running)return;
+      if(got===0&&performance.now()-started<4000)fails++; else fails=0;
+      if(fails>=3){mode="poll";return pollLoop();}      // proxy does not allow streaming: use the slower one-by-one mode
+      chip("Reconnecting","bad"); await sleep(Math.min(4000,700*(fails+1)));
+    }
+  }
+}
+
+// ---- fallback: one request per picture ----------------------------------------------------------------------------
+async function pollLoop(){
+  let seq=0,fails=0;
+  while(running){
+    try{
+      ctl=new AbortController();
+      const r=await fetch("/api/frame?seq="+seq,{headers:{"X-Token":token},cache:"no-store",signal:ctl.signal});
+      if(r.status===401){badToken();return;}
+      fails=0;
+      if(r.status===204){onHeartbeat({dev:+r.headers.get("X-Device-Age")});continue;}
+      seq=+r.headers.get("X-Seq"); const bmp=await createImageBitmap(await r.blob());
+      let m={}; try{m=JSON.parse(atob(r.headers.get("X-Meta")||"e30="));}catch(e){}
+      draw(bmp,m); bmp.close();
+    }catch(e){if(!running)return;fails++;chip("No connection","bad");await sleep(Math.min(5000,500*fails));}
+  }
+}
+
+function start(){if(running||userPaused||!token)return;running=true;mode==="poll"?pollLoop():streamLoop();}
+function stop(){running=false;if(ctl)ctl.abort();}
+$("stop").onclick=()=>{if(!userPaused){userPaused=true;stop();$("stop").textContent="Resume";chip("Paused");}else{userPaused=false;$("stop").textContent="Pause";start();}};
+document.addEventListener("visibilitychange",()=>{if(document.hidden)stop();else start();});
+$("go").onclick=()=>{token=$("tok").value.trim();if(!token)return;localStorage.setItem("view_token",token);$("login").classList.add("hide");$("view").classList.remove("hide");start();};
+if(token){$("view").classList.remove("hide");start();}else $("login").classList.remove("hide");
+</script></main></body></html>
