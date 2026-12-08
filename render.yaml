@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: attendance-live
+    runtime: node
+    plan: free
+    buildCommand: "echo no build step"
+    startCommand: node server.js
+    healthCheckPath: /healthz
+    envVars:
+      - key: DEVICE_TOKEN
+        generateValue: true
+      - key: VIEW_TOKEN
+        generateValue: true
